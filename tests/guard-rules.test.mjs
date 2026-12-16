@@ -38,6 +38,29 @@ test("read-only Axiom endpoints stay allowed", () =>
   assert.equal(blocks("GET", "https://api3.axiom.trade/swap"), false);
 });
 
+test("wallet tracker edits stay allowed, including axiom's versioned solana paths", () =>
+{
+  for (const path of [
+    "add-tracked-wallet",
+    "add-tracked-wallet-v3",
+    "update-tracked-wallet-v3",
+    "remove-tracked-wallet-v3",
+    "import-tracked-wallets-v3",
+    "import-tracked-wallets-v4",
+    "remove-all-user-tracked-wallets-v3",
+    "add-group-v3",
+    "update-group-v3",
+    "remove-group-v3",
+    "toggle-all-v2",
+    "toggle-sounds-v2",
+  ])
+  {
+    assert.equal(blocks("POST", "https://api2.axiom.trade/" + path + "?v=2"), false, path);
+  }
+  // a version suffix must not open unrelated paths
+  assert.equal(blocks("POST", "https://api2.axiom.trade/add-tracked-wallet-v3-swap"), true);
+});
+
 test("transaction broadcasts are blocked on any RPC host", () =>
 {
   const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "sendTransaction", params: ["x"] });

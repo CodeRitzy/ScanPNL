@@ -97,7 +97,57 @@ function render()
   byId("equity").textContent = money(account.equity);
   byId("open").textContent = String(open.length);
   renderPositions(open);
+  renderOrders();
   renderSettings();
+}
+
+// pending paper limit orders, newest first; cancelling one goes through the background
+function renderOrders()
+{
+  const pending = state.orders.filter((order) => order.status === "pending" && order.trigger);
+  byId("orders-title").hidden = !pending.length;
+  byId("order-list").replaceChildren(
+    ...pending.reverse().map((order) =>
+    {
+      const row = node("div", "row");
+      const link = node(
+        "a",
+        "",
+        `${order.name || tokenName(order.mint)} · ${order.side === "buy" ? "Buy" : "Sell"} ${
+          // adv. tab orders show their label ("DCA 5 × 1m"), a dca also its progress
+          order.trigger.kind
+            ? order.trigger.label +
+              (order.trigger.kind === "time" ? ` (${order.trigger.done}/${order.trigger.slices})` : "")
+            : (order.trigger.above ? "above " : "below ") +
+              (order.trigger.label || "$" + num(order.trigger.usd))
+        }`,
+      );
+      link.href = "https://axiom.trade" + ScanPNLAccount.safeUrl(order.url, order.mint);
+      link.target = "_blank";
+      link.rel = "noopener";
+      const cancel = node("button", "button side-figure", "Cancel");
+      cancel.setAttribute("aria-label", "Cancel " + link.textContent);
+      cancel.onclick = () =>
+        run(async () =>
+        {
+          await message({ type: "cancel", id: order.id });
+          render();
+          status("Order cancelled.");
+        });
+      row.append(
+        link,
+        cancel,
+        node(
+          "small",
+          "",
+          order.side === "buy"
+            ? num(order.amount) + " SOL"
+            : Math.round(order.amount * 100) + "% of holding",
+        ),
+      );
+      return row;
+    }),
+  );
 }
 
 // open positions, largest first, each linking to its axiom page

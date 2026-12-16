@@ -10,6 +10,11 @@
   let executingCount = 0;
   let lastMarkAt = 0;
   let chartKey = "";
+  // the pending limit orders last sent to the chart
+  let limitKey = "";
+  // paper orders last sent to axiom's own orders tab, and when
+  let rowsKey = "";
+  let rowsAt = 0;
 
   // the open token's latest price from axiom's page, and the pending render
   let nativeQuote;
@@ -22,6 +27,8 @@
 
   // live prices sent to the background in batches, and the mints the page script streams
   const pendingMarks = new Map();
+  // sells by wallets a pending follow sell order watches, sent with the next price mark
+  const followTrades = new Map();
   let marksTimer;
   let subscribedKey = "";
 
@@ -644,6 +651,26 @@
         }
         if (!position.image && known.image) position.image = known.image;
       }
+
+      // tells the user when the background filled (or could not fill) a paper limit order
+      const waiting = new Set(
+        previous.orders
+          .filter((order) => order.trigger && order.status === "pending")
+          .map((order) => order.id),
+      );
+      // axiom's own orders tab already shows its toast for paper orders it lists
+      const axiomToasts = document.documentElement.dataset.scanpnlOrderToasts === "on";
+      for (const order of waiting.size && !axiomToasts ? next.orders : [])
+      {
+        if (!waiting.has(order.id) || !["filled", "failed"].includes(order.status)) continue;
+        notice(
+          "Paper limit " +
+            order.side +
+            (order.status === "filled"
+              ? " filled (" + (order.trigger.label || "$" + compact(order.trigger.usd)) + ")"
+              : " failed: " + (order.reason || "unknown error")),
+        );
+      }
     }
     account = next;
     return account;
@@ -691,6 +718,10 @@
       protocol: best.protocol || position?.protocol || quote?.protocol,
       image: best.image || position?.image || quote?.image,
       url: location.pathname + location.search,
+      // the page's curve, migration and deployer data for adv. tab orders
+      ...(quote?.mint === mint
+        ? { curve: quote.curve, migrated: quote.migrated, devHold: quote.devHold }
+        : {}),
     };
   }
 
@@ -1246,6 +1277,277 @@
     }
   }
 
+  // axiom's whole order form around an element (tabs, amount, limit trigger and submit), as marked
+  // by marketPanel
+  function orderPanel(element)
+  {
+    return (
+      element?.closest?.("[data-scanpnl-order-form]") ||
+      element?.closest?.("[data-scanpnl-order-region]") ||
+      null
+    );
+  }
+
+  // the side picked on the order form's buy/sell toggle (the active one is filled green or red)
+  function orderSide(element)
+  {
+    const sell = [...(orderPanel(element)?.querySelectorAll("button") || [])].find(
+      (button) => button.textContent.trim() === "Sell",
+    );
+    return /\bbg-decrease\b/.test(sell?.className || "") ? "sell" : "buy";
+  }
+
+  // true for the order form's plain "Buy" / "Sell" side toggle, which only switches the form
+  function sideToggle(button)
+  {
+    const pair = button?.parentElement?.children;
+    return (
+      /^(?:Buy|Sell)$/.test(button?.textContent.trim() || "") &&
+      pair?.length === 2 &&
+      [...pair].every((child) => child.tagName === "BUTTON") &&
+      [...pair].map((child) => child.textContent.trim()).join() === "Buy,Sell" &&
+      !!orderPanel(button)
+    );
+  }
+
+  // the limit trigger of the order form: its "MKT CAP" or "PRICE" input, in usd or sol
+  function limitTrigger(panel)
+  {
+    for (const input of panel?.querySelectorAll('input[type="text"],input:not([type])') || [])
+    {
+      const box = input.parentElement?.parentElement;
+      const label = box?.textContent.trim() || "";
+      if (!/^(?:MKT CAP|MC|PRICE)/i.test(label)) continue;
+      return {
+        input,
+        marketCap: !/^PRICE/i.test(label),
+        sol: !!box.querySelector('img[alt="SOL"]'),
+      };
+    }
+    return null;
+  }
+
+  // a number typed in an order field: "1,000", "$25K", "30%"; NaN when blank or invalid
+  function fieldNumber(input)
+  {
+    const match = /^(\d*\.?\d+)([KMB])?$/i.exec((input?.value || "").replace(/[,$%\s]/g, ""));
+    return match ? Number(match[1]) * ({ K: 1e3, M: 1e6, B: 1e9 }[match[2]?.toUpperCase()] || 1) : NaN;
+  }
+
+  // the limit tab's trigger as a usd price per token, from its "MKT CAP" or "PRICE" field
+  function priceTrigger(submit, panel, quote)
+  {
+    const trigger = limitTrigger(panel);
+    if (!trigger) throw Error("Limit trigger not found; switch to Market or reload");
+    const value = fieldNumber(trigger.input);
+    if (!(value > 0)) throw Error("Set a trigger price first");
+    let usd = value * (trigger.sol ? quote.solUsd : 1);
+    if (trigger.marketCap)
+    {
+      if (!(quote.supply > 0)) throw Error("Token supply is still loading; try again");
+      usd /= quote.supply;
+    }
+    if (!(usd > 0) || Math.abs(usd / quote.usd - 1) < 1e-9)
+    {
+      throw Error("Trigger price cannot be the same as current price");
+    }
+    return { usd, above: usd > quote.usd, label: submit.textContent.split("@").pop().trim().slice(0, 40) };
+  }
+
+  // an adv. tab order's trigger, read from the form of the mode on its submit button ("Place DCA
+  // Order"). `fields` are the form's other inputs in page order; `amount` is sol (buys) or the
+  // fraction of the holding (sells)
+  function advancedTrigger(submit, panel, fields, quote, side, amount)
+  {
+    const mode = submit.textContent.trim().replace(/^Place\s+/, "").replace(/\s+Order$/, "");
+    const active = (button) => /(?:^|\s)bg-primary(?:Stroke|Blue)(?:\s|$)/.test(button?.className || "");
+    const button = (text) =>
+      [...panel.querySelectorAll("button")].find((item) => item.textContent.trim() === text);
+    const percent = (input, label) =>
+    {
+      if (!input?.value.trim()) return 0;
+      const value = fieldNumber(input);
+      if (!(value >= 0 && value <= 100)) throw Error("Enter a " + label + " from 0 to 100%");
+      return value;
+    };
+    // curve and migration orders need the token still on its bonding curve
+    const onCurve = () =>
+    {
+      if (quote.curve === undefined) throw Error("Token data is still loading; try again");
+      if (quote.curve === null) throw Error("This token has already migrated");
+    };
+    switch (mode)
+    {
+      case "Migration":
+        onCurve();
+        return { kind: "migration", label: "Migration" };
+      case "Curve":
+      {
+        onCurve();
+        const value = fieldNumber(fields[0]);
+        if (!(value > 0 && value <= 100)) throw Error("Enter a curve percent from 1 to 100");
+        if (quote.curve >= value) throw Error("The curve is already past " + value + "%");
+        return { kind: "curve", percent: value, label: "Curve ≥ " + value + "%" };
+      }
+      case "Dev Sell":
+      {
+        if (quote.devHold === undefined) throw Error("Token data is still loading; try again");
+        if (!(quote.devHold > 0)) throw Error("The deployer holds none of this token");
+        const value = percent(fields[0], "dev sell share");
+        return { kind: "dev", percent: value, start: quote.devHold, label: "Dev sells " + (value ? "≥ " + value + "%" : "any") };
+      }
+      case "Follow Sell":
+      {
+        const walletInput = fields.find((input) => /wallet/i.test(input.placeholder));
+        const wallet = walletInput?.value.trim() || "";
+        if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(wallet)) throw Error("Enter a wallet to follow");
+        const value = percent(fields.find((input) => input !== walletInput), "follow sell share");
+        return {
+          kind: "follow",
+          wallet,
+          percent: value,
+          label: "Follow " + wallet.slice(0, 4) + "…" + wallet.slice(-4) + (value ? " ≥ " + value + "%" : ""),
+        };
+      }
+      case "Trailing SL":
+      {
+        if (side !== "sell") throw Error("Trailing stop loss sells only");
+        const value = fieldNumber(fields[0]);
+        // the field's own "%" / "SOL" toggle: the pressed one is the unit
+        const solToggle = [...(fields[0]?.parentElement?.parentElement?.querySelectorAll("button") || [])].find(
+          (item) => item.textContent.trim() === "SOL",
+        );
+        const bySol = solToggle?.getAttribute("aria-pressed") === "true" || active(solToggle);
+        if (!bySol)
+        {
+          if (!(value >= 1 && value <= 99)) throw Error("Enter a drop from 1 to 99%");
+          return { kind: "trail", percent: value, peak: quote.usd, label: "Trail " + value + "%" };
+        }
+        // by sol: the tokens this order sells, and their value now
+        const tokens = (account.positions[quote.mint]?.qty || 0) * amount;
+        if (!(value > 0 && value < (tokens * quote.usd) / quote.solUsd))
+        {
+          throw Error("Enter a drop below the position's SOL value");
+        }
+        return { kind: "trail", sol: value, tokens, peak: quote.usd, label: "Trail " + fmt(value) + " SOL" };
+      }
+      case "DCA":
+      case "TWAP":
+      {
+        let slices;
+        let every;
+        if (mode === "DCA")
+        {
+          slices = fieldNumber(fields[0]);
+          const unit = ["s", "m", "h"].find((text) => active(button(text))) || "m";
+          every = fieldNumber(fields[1]) * { s: 1000, m: 60000, h: 3600000 }[unit];
+        }
+        else
+        {
+          // axiom spreads a twap over its duration: "5 slices · every 60 s"
+          const plan = /(\d+)\s*slices?\s*·\s*every\s*(\d+)\s*s/.exec(panel.textContent);
+          const minutes = fieldNumber(fields[0]);
+          slices = plan ? Number(plan[1]) : minutes;
+          every = plan ? Number(plan[2]) * 1000 : 60000;
+        }
+        if (!Number.isInteger(slices) || slices < 1 || slices > 1000) throw Error("Set the number of " + mode + " slices");
+        if (!(every >= 1000)) throw Error("Set the " + mode + " interval");
+        if (every * (slices - 1) > 30 * 86400000) throw Error(mode + " orders can run up to 30 days");
+
+        // dca market cap bounds become usd prices per token; outside them a slice waits or skips
+        const bounds = {};
+        if (mode === "DCA")
+        {
+          for (const [key, input] of [["min", fields[2]], ["max", fields[3]]])
+          {
+            if (!input?.value.trim()) continue;
+            const cap = fieldNumber(input);
+            if (!(cap > 0)) throw Error("Enter a valid " + key + " market cap");
+            if (!(quote.supply > 0)) throw Error("Token supply is still loading; try again");
+            bounds[key] = cap / quote.supply;
+          }
+          if (bounds.min && bounds.max && bounds.min >= bounds.max) throw Error("Min MC must be below max MC");
+          if (active(button("Skip"))) bounds.skip = true;
+        }
+        const step = every % 60000 ? every / 1000 + "s" : every % 3600000 ? every / 60000 + "m" : every / 3600000 + "h";
+        return {
+          kind: "time",
+          slices,
+          every,
+          ...bounds,
+          ...(mode === "TWAP" ? { twap: true } : {}),
+          label: mode + " " + slices + " × " + step,
+        };
+      }
+      default:
+        throw Error("Paper " + mode + " orders are not supported yet");
+    }
+  }
+
+  // places a paper limit order from axiom's limit form, or an adv. tab order (advanced); it fills
+  // at the market price once its trigger is met (in the background, also while this tab is closed)
+  async function placeLimit(side, submit, button, advanced = false)
+  {
+    try
+    {
+      if (!account?.preferences?.paperEnabled) throw Error("Paper mode is off");
+      const panel = orderPanel(submit);
+      const amountInput = submit.closest("[data-scanpnl-order-region]")?.querySelector("input");
+      let amount = fieldNumber(amountInput);
+      if (!(amount > 0)) throw Error(side === "buy" ? "Enter an SOL amount" : "Enter a valid sell amount");
+      const wallets = nativeWalletCount(button) ?? 1;
+      if (!Number.isInteger(wallets) || wallets < 1 || wallets > 20)
+      {
+        throw Error("Select 1–20 wallets in Axiom before trading");
+      }
+      const quote = await executionQuote();
+
+      // sells: the amount is a percent, or sol worth of the holding when the field shows sol
+      if (side === "sell")
+      {
+        amount = amountInput.parentElement?.parentElement?.querySelector('img[alt="SOL"]')
+          ? ScanPNLSafety.solFraction(account.positions[quote.mint], quote, amount)
+          : amount / 100;
+      }
+      const fields = [...panel.querySelectorAll("input")].filter(
+        (input) => input !== amountInput && input.type !== "checkbox" && input.getClientRects().length,
+      );
+      const trigger = advanced
+        ? advancedTrigger(submit, panel, fields, quote, side, amount)
+        : priceTrigger(submit, panel, quote);
+      const settings = await executionSettings(side, quote.mint);
+      const prepared = await chrome.runtime.sendMessage({
+        type: "prepare",
+        id: crypto.randomUUID(),
+        mint: quote.mint,
+        side,
+        amount,
+        walletCount: wallets,
+        url: quote.url,
+        name: quote.name,
+        pairAddress: quote.pairAddress,
+        nativeSettings: { ...settings, referenceUsd: quote.usd },
+        trigger,
+      });
+      if (prepared.error) throw Error(prepared.error);
+      adoptState(prepared.state);
+      render();
+      notice(
+        advanced
+          ? "Paper " + trigger.label + " " + side + " placed"
+          : "Paper limit " +
+              side +
+              " placed: " +
+              (trigger.above ? "above " : "below ") +
+              (prepared.order.trigger.label || "$" + compact(trigger.usd)),
+      );
+    }
+    catch (error)
+    {
+      notice(error.message);
+    }
+  }
+
   // the trade panel or order form an element belongs to
   function tradeRegion(element)
   {
@@ -1666,9 +1968,15 @@
     }
     const region = tradeRegion(target);
     const clicked = target.closest("button");
+    if (sideToggle(clicked)) return;
     const label = clicked?.textContent.trim() || "";
-    const tradeButton = /^(Buy|Sell)\s+\S/.test(label) && !/^Buy delay/.test(label);
-    const preset = region && target.closest(".cursor-pointer");
+    // market, limit ("Buy @ 1.57K MC") and adv. ("Place DCA Order") submits
+    const tradeButton =
+      (/^(Buy|Sell)\s+\S/.test(label) && !/^Buy delay/.test(label)) ||
+      /^Place\s.*(?:Order|SL)$/.test(label);
+    // the instant panel's presets trade; the order form's presets only fill its AMOUNT field
+    const preset =
+      region && !region.matches("[data-scanpnl-order-region]") && target.closest(".cursor-pointer");
     const presetAmount =
       preset &&
       /^(\d*\.)?\d+%?$/.test(preset.textContent.trim()) &&
@@ -1792,6 +2100,14 @@
         const region = submitButton?.closest("[data-scanpnl-order-region]");
         const input = region?.querySelector("input");
         const amount = Number(input?.value);
+        if (["limit", "advanced"].includes(action.dataset.scanpnlKind))
+        {
+          if (submitButton)
+          {
+            placeLimit(action.dataset.scanpnlSide, submitButton, action, action.dataset.scanpnlKind === "advanced");
+          }
+          return;
+        }
         execute(
           action.dataset.scanpnlSide,
           action.dataset.scanpnlSide === "sell" ? amount / 100 : amount,
@@ -1872,6 +2188,21 @@
           event.target instanceof Element &&
           event.target.closest('input,textarea,[contenteditable="true"]');
         if (field?.closest(".buy-click-container")) return;
+        // enter in any field of axiom's order form (amount, limit trigger) places the paper order;
+        // the limit trigger sits outside the marked region, so axiom's own submit would run
+        const panel = field && event.key === "Enter" && orderPanel(field);
+        if (panel)
+        {
+          event.stopImmediatePropagation();
+          event.preventDefault();
+          if (event.type === "keydown" && !event.repeat)
+          {
+            [...panel.querySelectorAll('[data-scanpnl-action="submit"]')]
+              .find((copy) => copy.getClientRects().length)
+              ?.click();
+          }
+          return;
+        }
         if (
           !field ||
           (event.key === "Enter" && event.target instanceof Element && tradeRegion(event.target))
@@ -2409,9 +2740,11 @@
       }
     }
     let submitIndex = 0;
+    // axiom's submit button: "Buy Shiba" (market), "Buy @ 1.57K MC" or "Buy Shiba 0.1 @ 1.6K MC"
+    // (limit) or "Place DCA Order" (adv.)
     for (const submit of native("button").filter(
       (button) =>
-        /^(Buy|Sell)\s+\S/.test(button.textContent.trim()) &&
+        /^(?:(?:Buy|Sell)\s+\S|Place\s)/.test(button.textContent.trim()) &&
         !/^Buy delay/.test(button.textContent.trim()),
     ))
     {
@@ -2422,11 +2755,31 @@
       }
       if (!form || !form.querySelector("input") || !/AMOUNT/i.test(form.textContent)) continue;
       form.dataset.scanpnlOrderRegion = "";
+      // the whole form: the nearest ancestor that also holds the market / limit / adv. tabs
+      for (let whole = form, depth = 0; whole && depth < 8; whole = whole.parentElement, depth++)
+      {
+        if ([...whole.querySelectorAll("button")].some((tab) => tab.textContent.trim() === "Limit"))
+        {
+          whole.dataset.scanpnlOrderForm = "";
+          break;
+        }
+      }
       submit.dataset.scanpnlSubmit = String(submitIndex++);
       const copy = clone(submit);
       copy.dataset.scanpnlSubmit = submit.dataset.scanpnlSubmit;
       copy.dataset.scanpnlAction = "submit";
-      copy.dataset.scanpnlSide = submit.textContent.trim().startsWith("Sell") ? "sell" : "buy";
+      const label = submit.textContent.trim();
+      copy.dataset.scanpnlKind = /^Place\s/.test(label)
+        ? "advanced"
+        : /^(?:Buy|Sell)\b.*\s@\s/.test(label)
+          ? "limit"
+          : "market";
+      // adv. labels name no side: the form's buy/sell toggle does
+      copy.dataset.scanpnlSide = /^Sell/.test(label)
+        ? "sell"
+        : /^Buy/.test(label)
+          ? "buy"
+          : orderSide(submit);
       if (copy.textContent !== submit.textContent)
       {
         copy.replaceChildren(...[...submit.childNodes].map((node) => node.cloneNode(true)));
@@ -3121,9 +3474,13 @@
       chip.setAttribute("role", "status");
       chip.setAttribute("aria-label", "ScanPNL is running this trade panel");
       chip.innerHTML = LOGO + "<span>ScanPNL</span>";
-      document.documentElement.append(chip);
     }
-    chip.hidden = !native(".buy-click-container").some((panel) => panel.getClientRects().length);
+    const panel = native(".buy-click-container").find((element) => element.getClientRects().length);
+    // the chip lives in the panel's floating wrapper, on the panel's own layer, so axiom dialogs
+    // opened over the panel (a wallet profile) cover the chip too
+    const layer = panel?.closest(".fixed") || document.documentElement;
+    if (chip.parentElement !== layer) layer.append(chip);
+    chip.hidden = !panel;
   }
 
   // renders once, 100 ms after the last request
@@ -3146,6 +3503,15 @@
   window.addEventListener("message", (event) =>
   {
     if (event.source !== window || event.origin !== location.origin) return;
+    // cancel pressed on paper orders in axiom's own orders tab
+    if (event.data?.type === "scanpnl-paper-cancel-v1" && Array.isArray(event.data.ids))
+    {
+      const ids = event.data.ids.slice(0, 50);
+      const orders = account?.orders.filter((order) => order.status === "pending" && ids.includes(order.id)) || [];
+      Promise.all(orders.map((order) => send({ type: "cancel", id: order.id })))
+        .then(() => orders.length && (render(), notice("Paper order cancelled")))
+        .catch((error) => notice(error.message));
+    }
     if (
       event.data?.type === "scanpnl-sol-price-v1" &&
       Number.isFinite(event.data.usd) &&
@@ -3215,6 +3581,22 @@
         });
         scheduleRender();
         pendingMarks.set(position.mint, mark);
+      }
+      // a token with a pending limit order and no holding: its price still goes to the background,
+      // which fills the order once the trigger is reached
+      else if (
+        !(position?.qty > 0) &&
+        Number.isFinite(tick.usd) &&
+        tick.usd > 0 &&
+        solUsd > 0 &&
+        Math.abs(Date.now() - tick.at) < 5000 &&
+        ScanPNLAccount.limitMints(account).has(tick.mint)
+      )
+      {
+        pendingMarks.set(tick.mint, { mint: tick.mint, usd: tick.usd, solUsd, at: tick.at });
+      }
+      if (pendingMarks.size)
+      {
         if (!marksTimer)
         {
           marksTimer = setTimeout(() =>
@@ -3264,7 +3646,21 @@
             quote.usd !== nativeQuote.usd ||
             quote.solUsd !== nativeQuote.solUsd;
           nativeQuote = quote;
-          if (moved) scheduleRender();
+          const trade = quote.trade;
+          if (
+            trade?.side === "sell" &&
+            account?.orders.some(
+              (order) =>
+                order.status === "pending" &&
+                order.mint === quote.mint &&
+                order.trigger?.wallet === trade.maker,
+            )
+          )
+          {
+            followTrades.set(trade.sig || trade.maker + quote.at, { ...trade, mint: quote.mint });
+            if (followTrades.size > 20) followTrades.delete(followTrades.keys().next().value);
+          }
+          if (moved || followTrades.size) scheduleRender();
         }
       }
       catch {}
@@ -3417,7 +3813,7 @@
       const labelSpan = [...selector.querySelectorAll("span")].find(
         (span) => !span.children.length && span.textContent.trim(),
       );
-      if (labelSpan && portfolioPaper) formatted(portfolioClone(labelSpan), "scanpnl.");
+      if (labelSpan && portfolioPaper) formatted(portfolioClone(labelSpan), "Paper");
       const selectAll = native("button").find(
         (button) =>
           button.textContent.trim() === "Unselect All" ||
@@ -3445,7 +3841,7 @@
             const nameSpan = choice.querySelector("span.text-nowrap");
             if (nameSpan)
             {
-              nameSpan.textContent = "scanpnl.";
+              nameSpan.textContent = "Paper";
               const next = nameSpan.nextElementSibling;
               if (next) next.replaceChildren();
             }
@@ -3619,6 +4015,25 @@
           location.origin,
         );
       }
+
+      // paper limit / adv. orders for axiom's own orders tab: on change, and every 5 s for page
+      // scripts that start later
+      const rowsKeyNext = account.orders
+        .filter((order) => order.trigger)
+        .map((order) => [order.id, order.status, order.trigger.done, order.trigger.peak].join(":"))
+        .join();
+      if (rowsKeyNext !== rowsKey || Date.now() - rowsAt > 5000)
+      {
+        rowsKey = rowsKeyNext;
+        rowsAt = Date.now();
+        window.postMessage(
+          {
+            type: "scanpnl-paper-orders-v1",
+            rows: account.preferences.paperEnabled ? ScanPNLAccount.axiomRows(account) : [],
+          },
+          location.origin,
+        );
+      }
       let pageQuote;
       try
       {
@@ -3632,6 +4047,7 @@
               .filter((position) => position.qty > 0)
               .map((position) => position.mint),
             ...quickBuys.keys(),
+            ...ScanPNLAccount.limitMints(account),
             ...(pageQuote ? [pageQuote] : []),
           ]),
         ].sort()
@@ -3782,21 +4198,61 @@
         );
       }
 
-      // the price goes to the background only when it moved, or every 10 s
+      // pending paper limit orders and trailing stops, drawn as lines on the chart of their token
+      const lineSolUsd = quote?.solUsd || account.solUsd;
+      const limitLines = account.orders
+        .filter(
+          (order) =>
+            order.status === "pending" &&
+            (order.trigger?.kind === undefined || order.trigger.kind === "trail"),
+        )
+        .filter((order) => order.trigger && (order.trigger.kind !== "trail" || lineSolUsd > 0))
+        .map((order) => ({
+          id: order.id,
+          mint: order.mint,
+          side: order.side,
+          usd: order.trigger.kind
+            ? order.trigger.sol === undefined
+              ? order.trigger.peak * (1 - order.trigger.percent / 100)
+              : order.trigger.peak - (order.trigger.sol * lineSolUsd) / order.trigger.tokens
+            : order.trigger.usd,
+          label:
+            (order.side === "buy" ? "Buy " : "Sell ") +
+            (order.trigger.kind
+              ? order.trigger.label
+              : (order.trigger.above ? "Above " : "Below ") +
+                (order.trigger.label || "$" + compact(order.trigger.usd))) +
+            " | " +
+            (order.side === "buy"
+              ? fmt(order.amount) + " SOL"
+              : Math.round(order.amount * 100) + "%"),
+        }))
+        .filter((line) => line.usd > 0);
+      const limitKeyNext = JSON.stringify(limitLines);
+      if (limitKeyNext !== limitKey)
+      {
+        limitKey = limitKeyNext;
+        window.postMessage({ type: "scanpnl-chart-orders-v1", orders: limitLines }, location.origin);
+      }
+
+      // the price goes to the background only when it moved, or every 10 s (for a held token, or
+      // one with a pending limit order)
       if (
         quote &&
-        account.positions[quote.mint] &&
+        (account.positions[quote.mint] || ScanPNLAccount.limitMints(account).has(quote.mint)) &&
         !executing &&
         Date.now() - lastMarkAt > 1500 &&
-        (quote.usd !== markedUsd || Date.now() - lastMarkAt > 10000)
+        (quote.usd !== markedUsd || followTrades.size || Date.now() - lastMarkAt > 10000)
       )
       {
         lastMarkAt = Date.now();
         markedUsd = quote.usd;
+        const trades = [...followTrades.values()].filter((trade) => trade.mint === quote.mint);
+        followTrades.clear();
         chrome.runtime
           .sendMessage({
             type: "mark",
-            quote,
+            quote: { ...quote, trades },
           })
           .catch(() => {});
       }

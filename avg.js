@@ -30,6 +30,8 @@
   const lineVersions = { buy: 0, sell: 0 };
   let activeChart = null;
   let drawnKey = "";
+  // pending paper limit orders of every token: { id, mint, side, usd, label }
+  let limitOrders = [];
 
   // orders in progress: lines wait until they fill
   const pendingOrders = new Set();
@@ -220,7 +222,7 @@
   {
     try
     {
-      ++lineVersions[side];
+      lineVersions[side] = (lineVersions[side] || 0) + 1;
       const line = lines[side];
       lines[side] = null;
       if (!line) return;
@@ -233,6 +235,27 @@
     catch (error)
     {
       status("remove failed: " + error.message);
+    }
+  }
+
+  // draws a line at each pending limit order of the open token and removes the rest
+  function drawOrders(chart)
+  {
+    const scale = chart && chartMode ? currentScale(chart) : 0;
+    const wanted = new Set();
+    for (const order of limitOrders)
+    {
+      if (!chart || order.mint !== mint || !(scale > 0)) continue;
+      const key = "order:" + order.id;
+      wanted.add(key);
+      draw(chart, key, order.usd * scale, order.label, DEFAULT_COLORS[order.side]);
+    }
+    for (const key of Object.keys(lines))
+    {
+      if (!key.startsWith("order:") || wanted.has(key)) continue;
+      remove(key);
+      delete lines[key];
+      delete lineVersions[key];
     }
   }
 
@@ -259,7 +282,7 @@
       {
         try
         {
-          const version = lineVersions[side];
+          const version = lineVersions[side] || 0;
           const created = chart.createShape(
             { time: Math.floor(Date.now() / 1000), price },
             {
@@ -372,6 +395,7 @@
     {
       remove("buy");
       remove("sell");
+      drawOrders(null);
       mint = "";
       pathname = "";
       supply = 0;
@@ -395,7 +419,8 @@
       activeChart = chart;
       drawnKey = "";
     }
-    if (!chartMode) return;
+    if (!chartMode) return status("waiting for native chart mode");
+    drawOrders(chart);
     const average = averages();
     const scale = average.native ? 1 : currentScale(chart);
     if (!average.buy)
@@ -466,8 +491,23 @@
         {
           remove("buy");
           remove("sell");
+          drawOrders(null);
           drawnKey = "";
         }
+        return;
+      }
+      if (data?.type === "scanpnl-chart-orders-v1" && Array.isArray(data.orders))
+      {
+        limitOrders = data.orders.filter(
+          (order) =>
+            typeof order?.id === "string" &&
+            typeof order.mint === "string" &&
+            ["buy", "sell"].includes(order.side) &&
+            Number.isFinite(order.usd) &&
+            order.usd > 0 &&
+            typeof order.label === "string",
+        );
+        scheduleSync();
         return;
       }
       if (data?.type === "scanpnl-chart-mode-v1")

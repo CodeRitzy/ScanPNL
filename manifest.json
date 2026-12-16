@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "ScanPNL",
   "short_name": "ScanPNL",
-  "version": "1.0.1",
-  "version_name": "Beta 1.0.1",
+  "version": "1.0.2",
+  "version_name": "Beta 1.0.2",
   "minimum_chrome_version": "125",
   "description": "Instant trade controls, positions, chart fills, and live P&L for supported crypto terminals.",
   "icons": {

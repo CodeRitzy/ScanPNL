@@ -13,9 +13,9 @@
   async function connect()
   {
     const runtime = window.ScanPNLNativeRuntime;
-    const bootUrls = [
-      ...new Set(performance.getEntriesByType("resource").map((entry) => entry.name)),
-    ].filter((url) => url.startsWith(location.origin + "/assets/boot-app-") && url.includes(".js"));
+    const bootUrls = runtime.assets().filter(
+      (url) => url.startsWith(location.origin + "/assets/boot-app-") && url.includes(".js"),
+    );
     for (const bootUrl of bootUrls)
     {
       const code = await runtime.source(bootUrl);

@@ -35,6 +35,8 @@
         pair: pair.pairAddress,
         name: pair.baseToken.symbol,
         image: pair.info?.imageUrl,
+        // a pump.fun token trading on pumpswap has left its bonding curve
+        ...(pair.dexId === "pumpswap" ? { migrated: true } : {}),
       };
     }
     return {

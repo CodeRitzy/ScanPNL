@@ -28,6 +28,60 @@
   const finite = (value, min = 0, max = Number.MAX_VALUE) =>
     typeof value === "number" && Number.isFinite(value) && value >= min && value <= max;
 
+  const DAY = 86400000;
+
+  // the fields a stored trigger may hold
+  const TRIGGER_FIELDS = [
+    "kind", "usd", "above", "label", "percent", "sol", "peak", "tokens", "start", "wallet",
+    "every", "slices", "done", "next", "min", "max", "skip", "twap",
+  ];
+
+  // checks for each advanced order kind of axiom's adv. tab
+  const TRIGGER_KINDS = {
+    // trailing stop: sells once the price falls `percent` below its peak, or the `tokens` being
+    // sold lose `sol` of value from the peak
+    trail: (trigger) =>
+      finite(trigger.peak, Number.MIN_VALUE) &&
+      (trigger.sol === undefined
+        ? finite(trigger.percent, 1, 99)
+        : trigger.percent === undefined &&
+          finite(trigger.sol, Number.MIN_VALUE, 1e9) &&
+          finite(trigger.tokens, Number.MIN_VALUE)),
+    // fills the moment the token leaves its bonding curve
+    migration: () => true,
+    // fills once the bonding curve reaches `percent`
+    curve: (trigger) => finite(trigger.percent, 0, 100),
+    // fills once the deployer's share of the supply drops `percent` % below `start` (0 = any sell)
+    dev: (trigger) => finite(trigger.percent, 0, 100) && finite(trigger.start, Number.MIN_VALUE, 100),
+    // fills when `wallet` sells at least `percent` % of its tokens in one trade (0 = any sell)
+    follow: (trigger) => MINT.test(trigger.wallet || "") && finite(trigger.percent, 0, 100),
+    // dca / twap: `slices` equal fills `every` ms apart from `next`; a slice outside the optional
+    // min / max usd price waits, or is skipped with `skip`
+    time: (trigger) =>
+      Number.isInteger(trigger.slices) &&
+      trigger.slices >= 1 &&
+      trigger.slices <= 1000 &&
+      Number.isInteger(trigger.done) &&
+      trigger.done >= 0 &&
+      trigger.done <= trigger.slices &&
+      finite(trigger.every, 1000, 30 * DAY) &&
+      trigger.every * (trigger.slices - 1) <= 30 * DAY &&
+      finite(trigger.next, 0) &&
+      [trigger.min, trigger.max].every((bound) => bound === undefined || finite(bound, Number.MIN_VALUE)) &&
+      [undefined, true, false].includes(trigger.skip) &&
+      [undefined, true, false].includes(trigger.twap),
+  };
+
+  // a limit order's trigger: without a kind it fills once the usd price reaches `usd` from below
+  // (above: true) or from above (above: false); label is the target as axiom showed it ("1.57K MC")
+  const validTrigger = (trigger) =>
+    !!trigger &&
+    (trigger.label === undefined ||
+      (typeof trigger.label === "string" && trigger.label.length <= 40)) &&
+    (trigger.kind === undefined
+      ? finite(trigger.usd, Number.MIN_VALUE) && typeof trigger.above === "boolean"
+      : Object.hasOwn(TRIGGER_KINDS, trigger.kind) && TRIGGER_KINDS[trigger.kind](trigger));
+
   // delay before an order fills: fixed, or random within the chosen range
   function executionDelay(preferences, random = Math.random)
   {
@@ -228,7 +282,8 @@
         !["buy", "sell"].includes(order.side) ||
         !MINT.test(order.mint) ||
         !finite(order.amount, Number.MIN_VALUE) ||
-        !finite(order.createdAt, 0, latest)
+        !finite(order.createdAt, 0, latest) ||
+        (order.trigger !== undefined && !validTrigger(order.trigger))
       )
       {
         throw Error("Invalid order");
@@ -547,6 +602,22 @@
     {
       throw Error("Invalid order");
     }
+    // the trigger keeps its known fields only; a dca / twap runs its first slice right away
+    const trigger =
+      request.trigger === undefined
+        ? undefined
+        : Object.fromEntries(
+          TRIGGER_FIELDS.filter((key) => request.trigger?.[key] !== undefined).map((key) => [
+            key,
+            request.trigger[key],
+          ]),
+        );
+    if (trigger?.kind === "time") Object.assign(trigger, { done: 0, next: now });
+    if (trigger !== undefined && !validTrigger(trigger)) throw Error("Invalid limit trigger");
+    if (trigger?.kind === "trail" && request.side !== "sell")
+    {
+      throw Error("Trailing stop loss sells only");
+    }
 
     // with paper wallets: the selected ones that can take this order
     const hasWallets = Object.keys(account.paperWallets || {}).length > 0;
@@ -563,6 +634,11 @@
           : "No selected paper wallet holds this token",
       );
     }
+    // like axiom, a limit sell needs a holding when it is placed
+    if (trigger && request.side === "sell" && !walletIds && !(account.positions[request.mint]?.qty > 0))
+    {
+      throw Error("No paper position to sell");
+    }
     const walletCount = walletIds?.length ?? request.walletCount ?? account.preferences.walletCount;
     if (!Number.isInteger(walletCount) || walletCount < 1 || walletCount > 20)
     {
@@ -577,9 +653,15 @@
       amount: request.amount,
       status: "pending",
       createdAt: now,
-      executeAfter: now + executionDelay(next.preferences),
+      // a limit order fills when its trigger is crossed, with no extra delay
+      executeAfter: trigger ? now : now + executionDelay(next.preferences),
+      ...(trigger ? { trigger } : {}),
       walletCount,
+      ...(trigger && typeof request.name === "string" && request.name
+        ? { name: request.name.slice(0, 64) }
+        : {}),
       ...(walletIds ? { walletIds } : {}),
+      ...(trigger && MINT.test(request.pairAddress || "") ? { pairAddress: request.pairAddress } : {}),
       walletSizing: next.preferences.walletSizing || "per-wallet",
       costs: { ...next.preferences.costs },
       url: safeUrl(request.url, request.mint),
@@ -600,11 +682,16 @@
       }
       validatePreferences({ ...next.preferences, costs: settings.costs });
       order.costs = { ...settings.costs };
-      order.nativeSettings = {
-        source: settings.source,
-        tolerance: settings.tolerance,
-        referenceUsd: settings.referenceUsd,
-      };
+      // a limit order fills at the market price when triggered, so no slippage limit against the
+      // price at placement
+      if (!trigger)
+      {
+        order.nativeSettings = {
+          source: settings.source,
+          tolerance: settings.tolerance,
+          referenceUsd: settings.referenceUsd,
+        };
+      }
     }
     next.orders.push(order);
     return { state: next, order };
@@ -741,13 +828,271 @@
     return next;
   }
 
-  // cancels orders left pending for over 30 s (the page that placed them is gone)
+  // mints with a pending limit order, so their prices keep coming in
+  function limitMints(account)
+  {
+    return new Set(
+      account.orders
+        .filter((order) => order.status === "pending" && order.trigger)
+        .map((order) => order.mint),
+    );
+  }
+
+  // true once the token's latest data meets the trigger. curve, migration, dev and follow data
+  // only come from axiom's token page (curve / migrated / devHold / trades on the quote)
+  function reached(trigger, token)
+  {
+    switch (trigger.kind)
+    {
+      case undefined:
+        return trigger.above ? token.usd >= trigger.usd : token.usd <= trigger.usd;
+      case "trail":
+        return trigger.sol === undefined
+          ? token.usd <= trigger.peak * (1 - trigger.percent / 100)
+          : (trigger.tokens * (trigger.peak - token.usd)) / token.solUsd >= trigger.sol;
+      case "migration":
+        return token.migrated === true;
+      case "curve":
+        return token.migrated === true || token.curve >= trigger.percent;
+      case "dev":
+        return (
+          finite(token.devHold, 0, 100) &&
+          token.devHold < trigger.start &&
+          ((trigger.start - token.devHold) / trigger.start) * 100 >= trigger.percent
+        );
+      case "follow":
+        // axiom only tells a sell of the whole holding (share 100); with "any" every sell counts
+        return (
+          Array.isArray(token.trades) &&
+          token.trades
+            .slice(0, 50)
+            .some(
+              (trade) =>
+                trade?.maker === trigger.wallet &&
+                trade.side === "sell" &&
+                (trigger.percent === 0 || trade.share >= trigger.percent),
+            )
+        );
+      default:
+        return false;
+    }
+  }
+
+  // runs a dca / twap order's next slice once it is due, as a child order filled at the quote;
+  // returns the account unchanged when no slice ran
+  function runSlice(account, order, token, now)
+  {
+    const trigger = order.trigger;
+    if (now < trigger.next) return account;
+    const outside = (trigger.min && token.usd < trigger.min) || (trigger.max && token.usd > trigger.max);
+    if (outside && !trigger.skip) return account;
+    let next = account;
+    let reason;
+    if (!outside)
+    {
+      // a sell slice sells its share of the holding at placement, as a part of what is left
+      const share = order.amount / trigger.slices;
+      const child = {
+        ...order,
+        id: order.id.slice(0, 100) + "#" + (trigger.done + 1),
+        parentId: order.id,
+        amount: order.side === "buy" ? share : Math.min(1, share / (1 - share * trigger.done)),
+        createdAt: now,
+        executeAfter: now,
+      };
+      delete child.trigger;
+      next = { ...next, orders: [...next.orders, child] };
+      try
+      {
+        next = fill(next, child, token, now);
+      }
+      catch (error)
+      {
+        reason = error.message;
+        next = {
+          ...next,
+          orders: next.orders.map((item) =>
+            item.id === child.id ? { ...item, status: "failed", reason, failedAt: now } : item,
+          ),
+        };
+      }
+    }
+
+    // a failed slice stops the order; the last slice completes it
+    const done = trigger.done + 1;
+    const end = reason
+      ? { status: "failed", reason, failedAt: now }
+      : done === trigger.slices
+        ? { status: "filled", filledAt: now }
+        : {};
+    return {
+      ...next,
+      orders: next.orders.map((item) =>
+        item.id === order.id
+          ? { ...item, trigger: { ...trigger, done, next: now + trigger.every }, ...end }
+          : item,
+      ),
+    };
+  }
+
+  // fills each pending limit / advanced order on the token whose trigger the fresh quote has
+  // reached, at that market price; an order that cannot fill (no sol, no holding left) is marked
+  // failed. returns the account and the ids of the orders that changed
+  function fillTriggered(account, token, now = Date.now())
+  {
+    try
+    {
+      core.quote(token, now);
+    }
+    catch
+    {
+      return { account, changed: [] };
+    }
+    if (!account.preferences.paperEnabled) return { account, changed: [] };
+    let next = account;
+    const changed = [];
+    for (const order of account.orders)
+    {
+      const trigger = order.trigger;
+      if (order.status !== "pending" || !trigger || order.mint !== token.mint) continue;
+      if (trigger.kind === "time")
+      {
+        const sliced = runSlice(next, order, token, now);
+        if (sliced !== next) changed.push(order.id);
+        next = sliced;
+        continue;
+      }
+
+      // a trailing stop follows the price up
+      if (trigger.kind === "trail" && token.usd > trigger.peak)
+      {
+        next = {
+          ...next,
+          orders: next.orders.map((item) =>
+            item.id === order.id ? { ...item, trigger: { ...trigger, peak: token.usd } } : item,
+          ),
+        };
+        changed.push(order.id);
+        continue;
+      }
+      if (!reached(trigger, token)) continue;
+      try
+      {
+        next = fill(next, order, token, now);
+      }
+      catch (error)
+      {
+        next = {
+          ...next,
+          orders: next.orders.map((item) =>
+            item.id === order.id
+              ? { ...item, status: "failed", reason: error.message, failedAt: now }
+              : item,
+          ),
+        };
+      }
+      changed.push(order.id);
+    }
+    return { account: next, changed };
+  }
+
+  // stand-in address for the wallet, deployer and nonce fields axiom's orders list requires
+  const NO_ADDRESS = "11111111111111111111111111111111";
+  const AXIOM_STATUS = { pending: "Active", filled: "Completed", cancelled: "Cancelled", failed: "Failed" };
+  const AXIOM_TYPES = { migration: "migration", curve: "curve", dev: "devSell", follow: "followSell" };
+
+  // the last 50 limit / adv. orders as rows of axiom's own orders list (its get-limit-orders-v2
+  // reply), so they show in axiom's orders tab. token amounts use 6 decimals, like pump.fun
+  function axiomRows(account)
+  {
+    return account.orders
+      .filter((order) => order.trigger)
+      .slice(-50)
+      .map((order) =>
+      {
+        const trigger = order.trigger;
+        const kind = trigger.kind;
+        const position = account.positions[order.mint];
+        const createdAt = new Date(order.createdAt).toISOString();
+        const share = (percent) => (percent ? String(percent) : null);
+        const [triggerType, triggerAmount] = {
+          trail:
+            trigger.sol === undefined
+              ? ["trailingStopLossPercent", String(trigger.percent)]
+              : ["trailingStopLossNative", String(trigger.sol)],
+          migration: ["migration", null],
+          curve: ["curvePercent", String(trigger.percent)],
+          dev: ["devSellPercent", share(trigger.percent)],
+          follow: ["followSellPercent", share(trigger.percent)],
+          time: ["time", null],
+        }[kind] || ["priceUsd", String(trigger.usd)];
+        const ticker = order.name || position?.ticker || null;
+        return {
+          id: order.id,
+          pairAddress: order.pairAddress || position?.pairAddress || order.mint,
+          tokenAddress: order.mint,
+          status: AXIOM_STATUS[order.status],
+          type:
+            kind === "trail"
+              ? "trailing stop loss"
+              : kind === "time"
+                ? "dca " + order.side
+                : order.side + " " + (AXIOM_TYPES[kind] || (trigger.above ? "above" : "below")),
+          amountRaw: String(
+            Math.round(order.side === "buy" ? order.amount * 1e9 : (position?.qty || 0) * order.amount * 1e6),
+          ),
+          amountUnits: order.side === "buy" ? "sol" : "token",
+          fundingToken: "sol",
+          triggerType,
+          triggerAmount,
+          highestPriceSeen: kind === "trail" ? String(trigger.peak) : null,
+          preset: { slippageBps: Math.round((order.costs?.slip || 0) * 1e4) },
+          createdAt,
+          walletAddress: NO_ADDRESS,
+          ticker,
+          tokenTicker: ticker,
+          tokenName: position?.name || ticker,
+          tokenDecimals: 6,
+          supplyRaw: String(Math.round((position?.supply || 1e9) * 1e6)),
+          protocol: position?.protocol || "",
+          deployerAddress: NO_ADDRESS,
+          followAddress: trigger.wallet || null,
+          groupId: null,
+          dcaExecuteAt:
+            kind === "time" && order.status === "pending" ? new Date(trigger.next).toISOString() : null,
+          dcaMinPrice: trigger.min ? String(trigger.min) : null,
+          dcaMaxPrice: trigger.max ? String(trigger.max) : null,
+          dcaTwap: trigger.twap
+            ? {
+              durationSeconds: Math.round((trigger.every * trigger.slices) / 1000),
+              intervalJitterPct: 0,
+              sizeVariancePct: 0,
+              seed: 0,
+            }
+            : null,
+          dcaGateMode: kind === "time" && (trigger.min || trigger.max) ? (trigger.skip ? "skip" : "wait") : null,
+          dcaWaitForRange: false,
+          dcaPausedAt: null,
+          quoteToken: "So11111111111111111111111111111111111111112",
+          quoteTokenTicker: "SOL",
+          nonceAccountAddress: NO_ADDRESS,
+          fillDetails: null,
+          signature: null,
+          signing: "policy",
+          cursor: { createdAt, id: order.id },
+          ...(order.reason ? { reason: String(order.reason).slice(0, 120) } : {}),
+        };
+      });
+  }
+
+  // cancels orders left pending for over 30 s (the page that placed them is gone); limit orders
+  // wait for their trigger
   function cancelOrphans(account, now = Date.now())
   {
     const next = structuredClone(account);
     for (const order of next.orders)
     {
-      if (order.status === "pending" && now - order.createdAt > 30000)
+      if (order.status === "pending" && !order.trigger && now - order.createdAt > 30000)
       {
         Object.assign(order, {
           status: "cancelled",
@@ -818,6 +1163,9 @@
     view,
     begin,
     fill,
+    limitMints,
+    fillTriggered,
+    axiomRows,
     cancelOrphans,
     backup,
     restore,

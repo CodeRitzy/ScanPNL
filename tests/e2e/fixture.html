@@ -17,7 +17,7 @@
       main { display: grid; grid-template-columns: 1fr 340px; gap: 16px; padding: 16px; }
       .chart { height: 420px; border: 1px solid #222; border-radius: 8px; background: linear-gradient(#14141a, #0e0e12); }
       /* Axiom's instant-trade window is dragged with a transform (react-draggable style). */
-      .window { position: fixed; left: 0; top: 0; width: 320px; transform: translate(1080px, 430px); border: 1px solid #333; border-radius: 10px; background: #16161c; }
+      .window { position: fixed; z-index: 50; left: 0; top: 0; width: 320px; transform: translate(1080px, 430px); border: 1px solid #333; border-radius: 10px; background: #16161c; }
       .title { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid #262630; }
       .title button { margin-left: auto; background: none; border: 1px solid #333; color: #bbb; border-radius: 6px; }
       .buy-click-container { padding: 10px 12px; }
@@ -60,7 +60,26 @@
     </div>
     <main>
       <div class="chart"></div>
-      <aside><p>Token info</p></aside>
+      <aside>
+        <p>Token info</p>
+        <!-- like axiom's order form: side toggle, market / limit / adv. tabs, then a region with the
+             amount and the submit; the limit trigger sits outside that region, as on axiom -->
+        <div id="order-form">
+          <div><button type="button" class="bg-increase" id="side-buy">Buy</button><button type="button" id="side-sell">Sell</button></div>
+          <div><button type="button">Market</button><button type="button" id="tab-limit">Limit</button><button type="button" id="tab-adv">Adv.</button></div>
+          <div>
+            <div><span>AMOUNT</span><div><input type="text" id="limit-amount" value="0.2" /></div><img alt="SOL" width="12" height="12" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Ccircle cx='6' cy='6' r='6' fill='%239945ff'/%3E%3C/svg%3E" /></div>
+            <span class="cursor-pointer" id="form-preset">0.5</span>
+            <button type="button" id="limit-submit" data-native>Buy @ 10M MC</button>
+          </div>
+          <div id="trigger-box"><span>MKT CAP</span><div><input type="text" id="limit-trigger" value="10000000" /></div><span>$</span></div>
+          <!-- adv. tab: its modes and their fields, laid out like axiom's -->
+          <div id="adv-tabs" hidden><button type="button">Migration</button><button type="button">DCA</button><button type="button">Follow Sell</button><button type="button">Trail SL</button></div>
+          <div data-mode="DCA" hidden><span>SLICES</span><div><input type="text" value="2" /></div><span>INTERVAL</span><div><input type="text" value="1" /></div><button type="button" class="bg-primaryStroke text-textPrimary">s</button><button type="button" class="hover:bg-primaryStroke/40">m</button><button type="button">h</button><span>MIN MC</span><div><input type="text" placeholder="None" /></div><span>MAX MC</span><div><input type="text" placeholder="None" /></div></div>
+          <div data-mode="Follow Sell" hidden><span>FOLLOW</span><div><input type="text" id="follow-wallet" placeholder="Wallet to follow" /></div><span>FOLLOW SELL ≥</span><div><input type="text" placeholder="Any" /></div><span>%</span></div>
+          <div data-mode="Trail SL" hidden><span>SELL WHEN DROP</span><div><input type="text" value="30" /></div><div><button type="button" aria-pressed="true" class="bg-primaryStroke text-textPrimary">%</button><button type="button" aria-pressed="false" class="text-textTertiary">SOL</button></div></div>
+        </div>
+      </aside>
     </main>
     <section class="pulse" data-pulse-chain="sol">
       <h2>New Pairs</h2>
@@ -88,9 +107,10 @@
     <section class="pulse">
       <div style="position: relative"><a href="/token/Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB?chain=sol">TRK</a><span>0.01</span><button type="button" class="bg-primaryBlue group/quickBuyButton" id="tracker-qb" data-native><i class="ri-flashlight-fill"></i><span>0.1</span></button></div>
     </section>
-    <div class="window" id="instant">
+    <!-- like axiom: a fixed, dragged wrapper on its own layer around a clipping card -->
+    <div class="window fixed" id="instant">
       <div class="title"><span>Instant Trade</span><button><i class="ri-wallet-line"></i><span>1</span></button></div>
-      <div class="body">
+      <div class="body" style="overflow: hidden">
         <div class="buy-click-container">
           <div>
             <div class="head"><span>Buy</span><div><img alt="SOL" width="12" height="12" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Ccircle cx='6' cy='6' r='6' fill='%239945ff'/%3E%3C/svg%3E" /><span>12.34</span></div></div>
@@ -132,6 +152,31 @@
           window.nativeClicks++;
           fetch("https://api3.axiom.trade/native-buy", { method: "POST", body: "{}" }).catch(() => {});
         });
+      // axiom's side toggle, tabs and adv. modes switch the form's fields and the submit label
+      const form = { side: "buy", adv: false, mode: "Migration" };
+      const ADV = { Migration: "Place Migration Order", DCA: "Place DCA Order", "Follow Sell": "Place Follow Sell Order", "Trail SL": "Place Trailing SL" };
+      function syncForm() {
+        document.getElementById("side-buy").className = form.side === "buy" ? "bg-increase" : "";
+        document.getElementById("side-sell").className = form.side === "sell" ? "bg-decrease" : "";
+        document.getElementById("limit-submit").textContent = form.adv ? ADV[form.mode] : (form.side === "buy" ? "Buy" : "Sell") + " @ 10M MC";
+        document.getElementById("trigger-box").hidden = form.adv;
+        document.getElementById("adv-tabs").hidden = !form.adv;
+        for (const box of document.querySelectorAll("[data-mode]")) box.hidden = !form.adv || box.dataset.mode !== form.mode;
+      }
+      for (const side of ["buy", "sell"])
+        document.getElementById("side-" + side).addEventListener("click", () => ((form.side = side), syncForm()));
+      document.getElementById("tab-limit").addEventListener("click", () => ((form.adv = false), syncForm()));
+      document.getElementById("tab-adv").addEventListener("click", () => ((form.adv = true), syncForm()));
+      for (const button of document.querySelectorAll("#adv-tabs button"))
+        button.addEventListener("click", () => ((form.mode = button.textContent), syncForm()));
+      // the order form's amount preset fills AMOUNT, like axiom's quick sets
+      document.getElementById("form-preset").addEventListener("click", () => (document.getElementById("limit-amount").value = "0.5"));
+      // enter in the limit trigger runs axiom's own submit
+      document.getElementById("limit-trigger").addEventListener("keydown", (event) => {
+        if (event.key !== "Enter") return;
+        window.nativeClicks++;
+        fetch("https://sol-orders.axiom.trade/create-limit-order-v2-batched", { method: "POST", body: "{}" }).catch(() => {});
+      });
       // react fiber stand-in on the discover button, shaped like axiom's live props
       document.getElementById("discover-qb")["__reactFiber$fixture"] = {
         memoizedProps: { type: "button" },
@@ -163,6 +208,8 @@
       window.moveInstant = (x, y) => (document.getElementById("instant").style.transform = `translate(${x}px, ${y}px)`);
       // live price feeds, as native-token.js and portfolio-stream.js publish them
       let usd = 0.01;
+      // axiom's token page data the adv. orders watch (bonding curve, deployer share, last trade)
+      window.pageData = { curve: 50, migrated: false, devHold: 10 };
       window.setPrice = (v) => {
         usd = v;
         document.getElementById("price").textContent = "$" + v;
@@ -172,7 +219,7 @@
         window.postMessage(
           {
             type: "scanpnl-quote-v1",
-            quote: { mint: MINT, name: "FIXT", usd, solUsd: 100, supply: 1e9, protocol: "Pump V1", at: Date.now(), url: location.pathname + location.search, source: "axiom-chart" },
+            quote: { mint: MINT, name: "FIXT", usd, solUsd: 100, supply: 1e9, protocol: "Pump V1", at: Date.now(), url: location.pathname + location.search, source: "axiom-chart", ...window.pageData },
           },
           location.origin,
         );
