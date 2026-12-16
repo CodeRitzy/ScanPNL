@@ -25,6 +25,19 @@
   ];
   const TRACKER = "(?:sol|arc|rh|bnb|ink|hype|base|eth|eth-v2)-api[0-9]*|api[0-9]*|api-sol[0-9]*";
   const SEARCH_SUFFIX = "(?:-v[0-9]+)?/?";
+  // wallet tracker edits: they change alerts and lists, never funds
+  const TRACKER_EDITS = [
+    "add-tracked-wallet",
+    "update-tracked-wallet",
+    "remove-tracked-wallet",
+    "remove-all-user-tracked-wallets",
+    "import-tracked-wallets",
+    "add-group",
+    "update-group",
+    "remove-group",
+    "toggle-all",
+    "toggle-sounds",
+  ];
 
   // writes that never move funds, so axiom keeps working in paper mode
   const ALLOW = [
@@ -104,18 +117,13 @@
       "transactions-feed",
       "transactions-feed-trader-info-v3",
     ]),
-    // wallet tracker settings
-    ...each(API, ["update-tracked-wallet-v3"]),
+    // wallet tracker wallets, groups and alert toggles on each chain's api
+    ...each(TRACKER, [...TRACKER_EDITS, "import-tracked-wallets-v4"], "(?:wo/)?"),
+    // solana sends them to axiom's main api with versioned paths (add-tracked-wallet-v3); kept
+    // apart because chrome rejects the combined regex as too large
     ...each(
-      TRACKER,
-      [
-        "add-tracked-wallet",
-        "update-tracked-wallet",
-        "remove-tracked-wallet",
-        "remove-all-user-tracked-wallets",
-        "import-tracked-wallets",
-        "import-tracked-wallets-v4",
-      ],
+      API,
+      TRACKER_EDITS.map((name) => name + "-v[0-9]"),
       "(?:wo/)?",
     ),
     // watchlist star and the recent pairs read (sent as post)

@@ -57,12 +57,11 @@
   // binds to axiom's portfolio module: its store, its portfolio atoms and the rewards atom
   async function connect()
   {
-    const moduleUrl = [...performance.getEntriesByType("resource")]
-      .map((entry) => entry.name)
-      .find(
-        (url) => url.startsWith(location.origin + "/assets/portfolio-") && /\.js(?:\?|$)/.test(url),
-      );
-    if (!moduleUrl) throw Error("Portfolio module not loaded");
+    const moduleUrl = window.ScanPNLNativeRuntime.assets().find(
+      (url) => url.startsWith(location.origin + "/assets/portfolio-") && /\.js(?:\?|$)/.test(url),
+    );
+    // "Waiting for" retries every tick instead of backing off while axiom loads the module
+    if (!moduleUrl) throw Error("Waiting for the portfolio module");
     const code = await (await fetch(moduleUrl, { cache: "force-cache" })).text();
     const imports = window.ScanPNLNativeRuntime.imports(code, moduleUrl);
     await window.ScanPNLNativeRuntime.fromSource(code, moduleUrl);
@@ -118,13 +117,20 @@
     const portfolioAtom = await bind(portfolioImport);
     nativeOriginal = store.get(portfolioAtom);
     nativeState = nativeOriginal || {};
+    // older builds fetch it in this module; newer ones export its factory by name from the module
+    // that also exports `unifiedPortfolioSelectors`
     const unifiedMatch = code.match(
       /\{fetchPortfolioData:[\w$]+\}=[\w$]+\((?:!1|false),([\w$]+)\(`sol`\)\)/,
     );
-    const unifiedImport = unifiedMatch && imports.get(unifiedMatch[1]);
+    const selectors = [...imports.values()].find(
+      (found) => found.key === "unifiedPortfolioSelectors",
+    );
+    const unifiedImport =
+      (unifiedMatch && imports.get(unifiedMatch[1])) ||
+      (selectors && { url: selectors.url, key: "unifiedPortfolioDataAtomForChain" });
     if (!unifiedImport) throw Error("Native unified Solana portfolio binding changed");
     const unifiedFactory = await bind(unifiedImport);
-    const unifiedAtom = unifiedFactory("sol");
+    const unifiedAtom = typeof unifiedFactory === "function" && unifiedFactory("sol");
     if (!unifiedAtom || unifiedAtom === portfolioAtom)
     {
       throw Error("Native unified Solana portfolio atom unavailable");
@@ -452,11 +458,11 @@
     }
   });
 
-  // retries until the portfolio module loads
+  // retries until the portfolio module loads (often, so axiom's real wallet barely shows first)
   setInterval(() =>
   {
     if (enabled && !binding) sync();
-  }, 1000);
+  }, 250);
 
   // stops listening when the page goes away
   window.addEventListener("pagehide", () =>

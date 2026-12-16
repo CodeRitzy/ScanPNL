@@ -28,9 +28,7 @@
       catch {}
     }
     const runtime = window.ScanPNLNativeRuntime;
-    const assets = [
-      ...new Set(performance.getEntriesByType("resource").map((entry) => entry.name)),
-    ].filter(
+    const assets = runtime.assets().filter(
       (url) =>
         url.startsWith(location.origin + "/assets/") && new URL(url).pathname.endsWith(".js"),
     );
@@ -241,13 +239,9 @@
       }
       if (!solV2Rewards)
       {
-        const pages = performance
-          .getEntriesByType("resource")
-          .map((entry) => entry.name)
-          .filter(
-            (url) =>
-              url.startsWith(location.origin + "/assets/page-") && !url.includes("/page-sol-"),
-          );
+        const pages = window.ScanPNLNativeRuntime.assets().filter(
+          (url) => url.startsWith(location.origin + "/assets/page-") && !url.includes("/page-sol-"),
+        );
         for (const url of pages)
         {
           const code = await window.ScanPNLNativeRuntime.source(url);

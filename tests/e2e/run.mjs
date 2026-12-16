@@ -83,6 +83,10 @@ await context.route(
     });
   },
 );
+// axiom's orders list read: none of its own
+await context.route(/^https:\/\/sol-orders\.axiom\.trade\/get-limit-orders-v2/, (route) =>
+  route.fulfill({ status: 200, contentType: "application/json", body: "[]", headers: { "access-control-allow-origin": "*" } }),
+);
 await context.route(/^https:\/\/api\.dexscreener\.com\//, (route) =>
   route.fulfill({ status: 200, contentType: "application/json", body: "[]" }),
 );
@@ -139,6 +143,22 @@ check("chip sits centred on the panel's top edge", await anchored());
 await page.evaluate(() => window.moveInstant(700, 300));
 await page.waitForTimeout(100);
 check("chip follows when the panel is dragged", await anchored());
+// an axiom dialog opened over the panel (a wallet profile) covers the chip too
+const chipCovered = await page.evaluate(() =>
+{
+  const dialog = document.createElement("div");
+  dialog.style.cssText = "position: fixed; inset: 0; z-index: 100";
+  document.body.append(dialog);
+  // the chip ignores the pointer, so make it hit-testable for this check only
+  const chip = document.getElementById("scanpnl-chip");
+  chip.style.pointerEvents = "auto";
+  const box = chip.getBoundingClientRect();
+  const top = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+  chip.style.pointerEvents = "";
+  dialog.remove();
+  return top === dialog;
+});
+check("an Axiom dialog over the panel covers the chip too", chipCovered);
 await page.evaluate(() => window.moveInstant(1080, 430));
 const fees = await page.evaluate(() =>
   [...document.querySelectorAll(".buy-click-container [data-scanpnl-fee]")].map((e) =>
@@ -349,6 +369,25 @@ check(
   await until(() => page.evaluate(() => window.chartTrades > 0), 3e3),
 );
 
+// chrome's resource timing buffer stops at 250 entries; axiom chunks loaded after it fills (the chart
+// datafeed, the portfolio module) must still be found
+const lateChunk = await page.evaluate(async () =>
+{
+  await Promise.all(Array.from({ length: 300 }, (_, index) => fetch("/fill?" + index)));
+  const url = location.origin + "/assets/late-chunk-" + Date.now() + ".js";
+  await fetch(url);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  return {
+    buffered: performance.getEntriesByType("resource").some((entry) => entry.name === url),
+    found: window.ScanPNLNativeRuntime?.assets?.().includes(url) === true,
+  };
+});
+check(
+  "axiom chunks loaded after the timing buffer fills are still found",
+  lateChunk.found,
+  JSON.stringify(lateChunk),
+);
+
 // real writes are blocked in every context
 const attempt = (fn) => page.evaluate(fn);
 const captured = await attempt(() =>
@@ -471,6 +510,162 @@ await page.evaluate(() => localStorage.removeItem("useCumulativePnl"));
 await page.locator(".buy-click-container .text-decrease").nth(3).click(); // 100%: back to no position
 await until(async () => (await qty(MINT)) === 0);
 
+// limit orders: axiom's limit form places a paper order that fills at the market price once the
+// price reaches its trigger (the price is $0.011 here: 11M market cap)
+const limitOrders = () =>
+  worker.evaluate(() =>
+    chrome.storage.local.get("ledger").then(({ ledger }) => ledger.orders.filter((o) => o.trigger)),
+  );
+await page.locator("#side-sell").click();
+await page.waitForTimeout(300);
+check(
+  "the order form's Sell toggle reaches Axiom",
+  (await page.textContent("#limit-submit")) === "Sell @ 10M MC",
+);
+await page.locator("#side-buy").click();
+await page.waitForTimeout(700); // the paper copy follows axiom's label
+const clicksBefore = await page.evaluate(() => window.nativeClicks);
+await page.locator('[data-scanpnl-action="submit"][data-scanpnl-kind="limit"]').click();
+await until(async () => (await limitOrders()).length === 1, 5e3);
+let limits = await limitOrders();
+check(
+  "Limit tab places a pending paper buy below the price, not a market buy",
+  limits[0]?.status === "pending" &&
+    limits[0].trigger.above === false &&
+    Math.abs(limits[0].trigger.usd - 0.01) < 1e-12 &&
+    (await qty(MINT)) === 0,
+  JSON.stringify(limits[0]?.trigger),
+);
+await page.locator("#limit-trigger").fill("20000000");
+await page.locator("#limit-trigger").press("Enter");
+await until(async () => (await limitOrders()).length === 2, 5e3);
+limits = await limitOrders();
+check(
+  "Enter in the trigger field places a paper limit order, not Axiom's",
+  limits[1]?.trigger.above === true && (await page.evaluate(() => window.nativeClicks)) === clicksBefore,
+  JSON.stringify(limits[1]?.trigger),
+);
+await page.evaluate(() => window.setPrice(0.0095));
+await until(async () => (await qty(MINT)) > 0, 8e3);
+limits = await limitOrders();
+const limitFill = await lastTrade(MINT);
+check(
+  "the limit buy fills when the price reaches it, at the market price",
+  limits[0].status === "filled" && limitFill?.usd === 0.0095,
+  limits[0].status + " @ " + limitFill?.usd,
+);
+check("the other limit order keeps waiting", limits[1].status === "pending");
+await page.evaluate(() => window.setPrice(0.011));
+await page.locator(".buy-click-container .text-decrease").nth(3).click(); // 100%
+await until(async () => (await qty(MINT)) === 0);
+
+// adv. tab: each mode places a paper order that fills on axiom's page data or on time
+const advOrder = async (kind) => (await limitOrders()).filter((o) => o.trigger.kind === kind).at(-1);
+// nudges the price so the page sends a fresh mark, until the check passes
+const nudge = async (fn, ms = 8e3) =>
+{
+  const end = Date.now() + ms;
+  for (let step = 0; Date.now() < end; step++)
+  {
+    await page.evaluate((v) => window.setPrice(v), 0.0105 + (step % 2) * 0.0001);
+    await page.waitForTimeout(1700);
+    if (await fn()) return true;
+  }
+  return false;
+};
+const advSubmit = page.locator('[data-scanpnl-action="submit"][data-scanpnl-kind="advanced"]');
+await page.locator("#tab-adv").click();
+await page.waitForTimeout(700);
+await advSubmit.click();
+await until(async () => !!(await advOrder("migration")), 5e3);
+check("Adv. Migration places a pending paper order", (await advOrder("migration"))?.status === "pending");
+await page.evaluate(() => (window.pageData = { curve: null, migrated: true, devHold: 10 }));
+await nudge(async () => (await advOrder("migration"))?.status === "filled");
+check("the migration order fills when the token migrates", (await qty(MINT)) > 0);
+
+await page.locator("#adv-tabs button", { hasText: "DCA" }).click();
+await page.waitForTimeout(700);
+await advSubmit.click();
+await until(async () => !!(await advOrder("time")), 5e3);
+check(
+  "Adv. DCA reads slices and interval (2 x 1 s)",
+  (await advOrder("time"))?.trigger.slices === 2 && (await advOrder("time"))?.trigger.every === 1000,
+  JSON.stringify((await advOrder("time"))?.trigger),
+);
+await nudge(async () => (await advOrder("time"))?.status === "filled");
+const dcaId = (await advOrder("time"))?.id;
+const dcaTrades = await worker.evaluate(
+  (id) => chrome.storage.local.get("ledger").then(({ ledger }) => ledger.trades.filter((t) => t.orderId?.startsWith(id + "#")).length),
+  dcaId,
+);
+check("the DCA fills both slices, then completes", dcaTrades === 2, String(dcaTrades));
+
+const FOLLOW = "5Hr7wZg7oBpVhH5nngRqzr5W7ZFUfCsfEhbziZJak7fr";
+await page.locator("#adv-tabs button", { hasText: "Follow Sell" }).click();
+await page.waitForTimeout(700);
+await page.locator("#follow-wallet").fill(FOLLOW);
+await advSubmit.click();
+await until(async () => !!(await advOrder("follow")), 5e3);
+check("Adv. Follow Sell opens and places a paper order", (await advOrder("follow"))?.trigger.wallet === FOLLOW);
+await page.evaluate((maker) => (window.pageData = { ...window.pageData, trade: { maker, side: "sell", sig: "follow-1" } }), FOLLOW);
+await nudge(async () => (await advOrder("follow"))?.status === "filled");
+check("the follow order fills when the wallet sells", (await advOrder("follow"))?.status === "filled");
+await page.evaluate(() => delete window.pageData.trade);
+
+await page.locator("#side-sell").click();
+await page.locator("#adv-tabs button", { hasText: "Trail SL" }).click();
+await page.waitForTimeout(700);
+const heldBefore = await qty(MINT);
+await advSubmit.click();
+await until(async () => !!(await advOrder("trail")), 5e3);
+await page.evaluate(() => window.setPrice(0.012));
+await until(async () => (await advOrder("trail"))?.trigger.peak === 0.012, 5e3);
+check("Adv. Trail SL follows the price up", (await advOrder("trail"))?.trigger.peak === 0.012);
+await page.evaluate(() => window.setPrice(0.008));
+await until(async () => (await advOrder("trail"))?.status === "filled", 8e3);
+check("the trailing stop sells after a 30% drop", (await qty(MINT)) < heldBefore);
+await page.locator("#side-buy").click();
+await page.locator("#tab-limit").click();
+await page.evaluate(() => window.setPrice(0.011));
+await page.locator(".buy-click-container .text-decrease").nth(3).click(); // 100%
+await until(async () => (await qty(MINT)) === 0);
+
+// axiom's own orders tab: its orders read lists paper orders, and its cancel cancels them
+const ordersBefore = (await limitOrders()).length;
+await page.waitForTimeout(700);
+await page.locator('[data-scanpnl-action="submit"][data-scanpnl-kind="limit"]').click();
+await until(async () => (await limitOrders()).length === ordersBefore + 1, 5e3);
+const tabOrder = (await limitOrders()).at(-1);
+// a request the way axiom's client sends it (axios over xhr)
+const axiomXhr = (route, body) =>
+  page.evaluate(
+    ([route, body]) =>
+      new Promise((resolve) =>
+      {
+        const request = new XMLHttpRequest();
+        request.open("POST", "https://sol-orders.axiom.trade/" + route);
+        request.onloadend = () => resolve({ status: request.status, text: request.responseText });
+        request.send(JSON.stringify(body));
+      }),
+    [route, body],
+  );
+await page.waitForTimeout(700); // the rows reach the page
+const tabRows = JSON.parse((await axiomXhr("get-limit-orders-v2", { tokenAddress: MINT })).text);
+check(
+  "Axiom's orders read lists the pending paper order",
+  tabRows.some((row) => row.id === tabOrder.id && row.status === "Active" && row.type === "buy above"),
+  JSON.stringify(tabRows.map((row) => row.type + ":" + row.status)),
+);
+const tabCancel = await axiomXhr("cancel-limit-orders-v2", { ids: [tabOrder.id] });
+check("Axiom's cancel is answered for the paper order", JSON.parse(tabCancel.text).ids?.[0] === tabOrder.id, tabCancel.text);
+await until(async () => (await limitOrders()).at(-1).status === "cancelled", 3e3);
+check("Axiom's cancel cancels the paper order", (await limitOrders()).at(-1).status === "cancelled");
+
+// the order form's amount presets reach Axiom (they only fill AMOUNT)
+await page.locator("#form-preset").click();
+check("an order-form amount preset fills AMOUNT", (await page.inputValue("#limit-amount")) === "0.5");
+await page.locator("#limit-amount").fill("0.2");
+
 // ticker bar: paper positions only in active positions
 const ticker = () =>
   page.evaluate(() => ({
@@ -524,7 +719,18 @@ check(
   "popup lists the open quick-buy positions",
   (await popup.locator("#position-list .row").count()) === 4,
 );
+check(
+  "popup lists the pending limit order",
+  (await popup.locator("#order-list .row").count()) === 1,
+);
 await popup.screenshot({ path: path.join(SHOTS, "popup-on.png") });
+await popup.locator("#order-list .button").click();
+await until(async () => (await limitOrders())[1]?.status === "cancelled", 3e3);
+check(
+  "popup Cancel cancels the limit order",
+  (await limitOrders())[1]?.status === "cancelled" &&
+    (await popup.locator("#order-list .row").count()) === 0,
+);
 await popup.locator("#tab-settings").click();
 await popup.screenshot({ path: path.join(SHOTS, "popup-settings.png"), fullPage: true });
 await popup.locator("#tab-positions").click();

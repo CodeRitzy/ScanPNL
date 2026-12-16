@@ -108,10 +108,7 @@
     connection ||= (async () =>
     {
       const runtime = window.ScanPNLNativeRuntime;
-      const assets = performance
-        .getEntriesByType("resource")
-        .map((entry) => entry.name)
-        .filter((url) => url.startsWith(location.origin + "/assets/"));
+      const assets = runtime.assets();
       const bootUrl = assets.find(
         (url) =>
           new URL(url).pathname.startsWith("/assets/boot-app-") &&

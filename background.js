@@ -77,6 +77,21 @@ function viewFor(account, market, sender)
   return view;
 }
 
+// fills the pending limit orders the new quotes reached and saves the account when any changed
+async function fillLimits(account, quotes)
+{
+  let changed = false;
+  for (const quote of quotes)
+  {
+    const result = ScanPNLAccount.fillTriggered(account, quote);
+    if (!result.changed.length) continue;
+    account = result.account;
+    changed = true;
+  }
+  if (changed) await persist(account);
+  return account;
+}
+
 // latest market prices, kept for the browser session
 async function market()
 {
@@ -219,10 +234,12 @@ async function poll(fast = false, mint)
     if (!mint && Date.now() - (current.checkedAt || 0) < (fast ? 4000 : 20000)) return;
     try
     {
+      // held tokens and tokens with a pending limit order
       const held = ScanPNLAccount.walletEntries(account)
         .flatMap(([, wallet]) => Object.values(wallet.positions))
         .filter((position) => position.qty > 0)
-        .map((position) => position.mint);
+        .map((position) => position.mint)
+        .concat([...ScanPNLAccount.limitMints(account)]);
       const fresh = await ScanPNLMarket.refresh(
         held.concat(/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(mint || "") ? [mint] : []),
         current,
@@ -269,6 +286,7 @@ async function poll(fast = false, mint)
           }
         }
         if (changed) await persist(latestAccount);
+        await fillLimits(latestAccount, Object.values(fresh.quotes || {}));
       });
     }
     catch (error)
@@ -342,6 +360,8 @@ const handlers = {
     {
       throw Error("Invalid stream quote source");
     }
+    const limitMints = ScanPNLAccount.limitMints(job.account);
+    const accepted = [];
     await updateMarket((latest) =>
     {
       const quotes = { ...latest.quotes };
@@ -351,6 +371,7 @@ const handlers = {
       {
         ScanPNLCore.quote(quote);
         if (
+          !limitMints.has(quote.mint) &&
           !ScanPNLAccount.walletEntries(job.account).some(
             ([, wallet]) => wallet.positions[quote.mint]?.qty > 0,
           )
@@ -358,6 +379,7 @@ const handlers = {
         {
           continue;
         }
+        accepted.push(quote);
         const known = quotes[quote.mint];
         const chartIsFresh = known?.source === "axiom-chart" && Date.now() - known.at < 5000;
         if (!chartIsFresh && (!known || quote.at > known.at))
@@ -372,6 +394,7 @@ const handlers = {
       }
       return { ...latest, quotes, solUsd, solUsdAt };
     });
+    await fillLimits(job.account, accepted);
     return { ok: true };
   },
 
@@ -406,6 +429,8 @@ const handlers = {
       changed = true;
     }
     if (changed) await persist(job.account);
+    // trades only feed follow sell orders; the stored price leaves them out
+    const { trades, trade, ...stored } = quote;
     await updateMarket((latest) =>
     {
       const known = latest.quotes?.[quote.mint];
@@ -416,12 +441,13 @@ const handlers = {
         quotes: {
           ...latest.quotes,
           [quote.mint]: {
-            ...quote,
+            ...stored,
             source: quote.source === "axiom-chart" ? "axiom-chart" : "axiom",
           },
         },
       };
     });
+    await fillLimits(job.account, [quote]);
 
     // a small reply: sending the whole account back on every price froze axiom's page
     return { ok: true };

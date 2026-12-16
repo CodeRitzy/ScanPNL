@@ -11,14 +11,11 @@
   async function connect()
   {
     const runtime = window.ScanPNLNativeRuntime;
-    const url = performance
-      .getEntriesByType("resource")
-      .map((entry) => entry.name)
-      .find(
-        (name) =>
-          name.startsWith(location.origin + "/assets/sol-v2-runtime-graph-") &&
-          new URL(name).pathname.endsWith(".js"),
-      );
+    const url = runtime.assets().find(
+      (name) =>
+        name.startsWith(location.origin + "/assets/sol-v2-runtime-graph-") &&
+        new URL(name).pathname.endsWith(".js"),
+    );
     if (!url) throw Error("Native transaction module is still loading");
     const code = await runtime.source(url);
     await runtime.fromSource(code, url);

@@ -49,6 +49,17 @@
   let heartbeat = 0;
   let averagesBusy = false;
 
+  // axiom's exported atoms for each chart preference (current builds)
+  const SETTING_ATOMS = {
+    isMarketCap: "isMarketCapAtomSolV2",
+    currency: "selectedCurrencyAtomSolV2",
+    userBuyColor: "userBuyBubbleColorAtom",
+    userSellColor: "userSellBubbleColorAtom",
+    userBuyBorder: "userBuyBubbleBorderColorAtom",
+    userSellBorder: "userSellBubbleBorderColorAtom",
+    userBubbleSize: "userBubbleSizeAtom",
+  };
+
   // shows the adapter state on the page for diagnosis
   const status = (text) => (document.documentElement.dataset.scanpnlTokenRuntime = text);
   const source = (url) => window.ScanPNLNativeRuntime.source(url);
@@ -109,7 +120,7 @@
   // binds to the older sol token page: its pair, transaction and price atoms and its price function
   async function connectV1()
   {
-    const assets = performance.getEntriesByType("resource").map((entry) => entry.name);
+    const assets = window.ScanPNLNativeRuntime.assets();
     const pageUrl = assets.find(
       (url) =>
         url.startsWith(location.origin + "/assets/page-sol-") &&
@@ -179,15 +190,12 @@
   // binds to the sol-v2 token page atoms in axiom's sol runtime
   async function connectV2()
   {
-    const runtimeUrl = performance
-      .getEntriesByType("resource")
-      .map((entry) => entry.name)
-      .find(
-        (url) =>
-          url.startsWith(location.origin + "/assets/sol-v2-runtime-") &&
-          !url.includes("runtime-graph-") &&
-          new URL(url).pathname.endsWith(".js"),
-      );
+    const runtimeUrl = window.ScanPNLNativeRuntime.assets().find(
+      (url) =>
+        url.startsWith(location.origin + "/assets/sol-v2-runtime-") &&
+        !url.includes("runtime-graph-") &&
+        new URL(url).pathname.endsWith(".js"),
+    );
     if (!runtimeUrl) return;
     const code = await source(runtimeUrl);
     const imports = refs(code, runtimeUrl);
@@ -221,7 +229,69 @@
     for (const atom of atoms) store.sub(atom, readV2);
     modeFor("sol-v2", store);
     readV2();
+    syncOrders();
   }
+
+  // paper orders mirrored into axiom's own orders tab through its order event handler: new ones
+  // show right away, fills and cancels update their status (axiom shows its toast for a fill)
+  let orderRows;
+  const orderStatus = new Map();
+  const ORDER_EVENTS = { Completed: "order-completed", Failed: "order-failed", Cancelled: "order-cancelled" };
+  function syncOrders()
+  {
+    const handle = v2?.sol.handleSolV2OrderWsMessage;
+    if (!orderRows || typeof handle !== "function") return;
+    const context = {
+      notificationsEnabled: false,
+      playOrderFilledSound() {},
+      orderToasts: {},
+      setOrderToasts() {},
+    };
+    for (const row of orderRows)
+    {
+      const before = orderStatus.get(row.id);
+      orderStatus.set(row.id, row.status);
+      if (before === row.status) continue;
+      try
+      {
+        if (row.status === "Active")
+        {
+          handle({ type: "order-created", orderId: row.id, orderType: row.type, limitOrderRow: row }, context);
+        }
+        else if (before === "Active" && ORDER_EVENTS[row.status])
+        {
+          handle(
+            {
+              type: ORDER_EVENTS[row.status],
+              orderId: row.id,
+              ...(row.status === "Completed" ? { signature: null } : {}),
+              ...(row.status === "Failed" ? { message: row.reason || "Paper fill failed" } : {}),
+            },
+            context,
+          );
+        }
+        else continue;
+        document.documentElement.dataset.scanpnlOrderToasts = "on";
+      }
+      catch (error)
+      {
+        status(error.message);
+      }
+    }
+  }
+  window.addEventListener("message", (event) =>
+  {
+    if (
+      event.source === window &&
+      event.origin === location.origin &&
+      event.data?.type === "scanpnl-paper-orders-v1" &&
+      Array.isArray(event.data.rows)
+    )
+    {
+      orderRows = event.data.rows.slice(0, 50).filter((row) => typeof row?.id === "string");
+      syncOrders();
+    }
+  });
 
   // publishes the sol-v2 token page's price
   function readV2()
@@ -240,20 +310,39 @@
       const supply = Number(store.get(sol.tokenPageCurrentSupplyAtomSolV2));
       const transaction = store.get(sol.tokenPageLastBestPairTransactionAtomSolV2);
       if (!(usd > 0 && native > 0)) return;
+      const memePair = sol.toMemePairSolV2(info);
+      const trade = transaction ? sol.toMemeTransactionSolV2(transaction, undefined, undefined) : null;
+
+      // what the adv. tab orders watch: the bonding curve, migration, the deployer's share of the
+      // supply and the latest trade (a sell of the whole holding has share 100)
+      const onCurve = store.get(sol.tokenPageIsUngraduatedCurveAtomSolV2) === true;
+      const curve = Number(memePair?.bondingCurvePercent);
+      const devHold = Number(store.get(sol.tokenPageHoldersAtomSolV2)?.devHoldsPercent);
       publish(
         {
           runtime: "sol-v2",
           mint: info.token.tokenAddress,
-          pair: sol.toMemePairSolV2(info),
-          lastTransaction: transaction
-            ? sol.toMemeTransactionSolV2(transaction, undefined, undefined)
-            : null,
+          pair: memePair,
+          lastTransaction: trade,
           quote: {
             mint: info.token.tokenAddress,
             name: info.token.tokenTicker,
             usd,
             solUsd: solRate(),
             supply: Number.isFinite(supply) && supply > 0 ? supply : 0,
+            curve: onCurve && Number.isFinite(curve) ? curve : null,
+            migrated: !onCurve && !!(memePair?.extra?.migratedTo || memePair?.extra?.migratedFrom),
+            ...(Number.isFinite(devHold) ? { devHold } : {}),
+            ...(trade?.makerAddress && ["buy", "sell"].includes(trade.type)
+              ? {
+                trade: {
+                  maker: trade.makerAddress,
+                  side: trade.type,
+                  sig: String(trade.signature || "").slice(0, 100),
+                  ...(transaction.isSellAll === true ? { share: 100 } : {}),
+                },
+              }
+              : {}),
           },
         },
         transaction,
@@ -269,10 +358,7 @@
   async function averageSettings(runtime, store)
   {
     const prefix = runtime === "sol-v2" ? "ChartLinesManagerSolV2-" : "ChartLinesManagerSol-";
-    const url = performance
-      .getEntriesByType("resource")
-      .map((entry) => entry.name)
-      .find((name) => name.includes("/" + prefix));
+    const url = window.ScanPNLNativeRuntime.assets().find((name) => name.includes("/" + prefix));
     if (!url || context?.runtime !== runtime) return;
     if (window.ScanPNLNativeAverages?.runtime === runtime) return;
     if (averagesBusy) return;
@@ -310,10 +396,9 @@
   {
     const prefix =
       runtime === "sol" ? "useTradingViewDatafeedSol-" : "useTradingViewDatafeedSolV2-";
-    const url = performance
-      .getEntriesByType("resource")
-      .map((entry) => entry.name)
-      .find((name) => name.includes("/" + prefix) && new URL(name).pathname.endsWith(".js"));
+    const url = window.ScanPNLNativeRuntime.assets().find(
+      (name) => name.includes("/" + prefix) && new URL(name).pathname.endsWith(".js"),
+    );
     if (!url) return;
     averageSettings(runtime, store);
     const known = chartModes.get(url);
@@ -331,9 +416,16 @@
         const code = await source(url);
         const imports = refs(code, url);
 
-        // a function returning the current value of one chart preference
+        // a function returning the current value of one chart preference: newer chunks import it
+        // as a named atom, older ones read it through a getter
         async function reader(name)
         {
+          const named = [...imports.values()].find((found) => found.key === SETTING_ATOMS[name]);
+          if (named)
+          {
+            const atom = await bind(named);
+            return () => store.get(atom);
+          }
           const getter = modeGetter(code, name);
           if (!getter) throw Error("Native chart preference unavailable: " + name);
           if (imports.has(getter))
@@ -363,7 +455,8 @@
           size: "userBubbleSize",
         }))
         {
-          markerStyle[key] = await reader(name);
+          // bubble styles are cosmetic: one missing must not stop the average lines
+          markerStyle[key] = await reader(name).catch(() => () => undefined);
         }
         const mode = () => ({ currency: currency(), marketCap: isMarketCap() === true });
         let styleKey;

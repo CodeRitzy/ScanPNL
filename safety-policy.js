@@ -9,14 +9,13 @@
     return /^sell\s*init(?:ial|ials|ial\s+investment)?\.?$/i.test(String(text).trim());
   }
 
-  // true for trade buttons the paper account must intercept even when it cannot fill them
+  // true for trade buttons the paper account must intercept even when it cannot fill them.
+  // "follow sell" is left to axiom: it only opens the follow sell form, which places paper orders
   function unsupported(text)
   {
     return (
       (/^(?:quick\s*)?(?:buy|sell)\b/i.test(text) && !/^buy\s+delay\b/i.test(text)) ||
-      /^(?:follow sell|optimize dust|close all|sell all|snipe|withdraw|deposit|bridge to solana)\b/i.test(
-        text,
-      )
+      /^(?:optimize dust|close all|sell all|snipe|withdraw|deposit|bridge to solana)\b/i.test(text)
     );
   }
 

@@ -192,6 +192,93 @@
     });
   };
 
+  // paper orders as rows of axiom's orders list, from the content script
+  let paperRows = [];
+  const ORDERS_READ = /^https:\/\/[a-z0-9-]+\.axiom\.trade\/get-limit-orders-v2$/;
+  const ORDERS_CANCEL = /^https:\/\/[a-z0-9-]+\.axiom\.trade\/cancel-limit-orders-v2$/;
+  const xhrText = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, "responseText").get;
+  const xhrResponse = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, "response").get;
+
+  // axiom's orders list read (axios over xhr): the paper orders are added to its reply. older
+  // pages ("before") hold axiom's own orders only
+  function mergeRows(xhr, body)
+  {
+    let query = {};
+    try
+    {
+      query = JSON.parse(body) || {};
+    }
+    catch {}
+    if (query.before) return;
+    const rows = paperRows.filter((row) => !query.tokenAddress || row.tokenAddress === query.tokenAddress);
+    if (!rows.length) return;
+    let merged;
+    const read = () =>
+    {
+      if (merged !== undefined) return merged;
+      merged = null;
+      try
+      {
+        const list = JSON.parse(xhrText.call(xhr));
+        if (xhr.status === 200 && Array.isArray(list))
+        {
+          const ids = new Set(rows.map((row) => row.id));
+          merged = JSON.stringify([...list.filter((row) => !ids.has(row?.id)), ...rows]);
+        }
+      }
+      catch {}
+      return merged;
+    };
+    Object.defineProperty(xhr, "responseText", {
+      configurable: true,
+      get: () => (xhr.readyState === 4 && read()) || xhrText.call(xhr),
+    });
+    Object.defineProperty(xhr, "response", {
+      configurable: true,
+      get: () =>
+        (xhr.readyState === 4 && ["", "text"].includes(xhr.responseType) && read()) ||
+        xhrResponse.call(xhr),
+    });
+  }
+
+  // cancelling paper orders from axiom's orders tab: the extension cancels them and the request
+  // is answered here, like axiom's server would ({ ids }). real ids in it stay blocked
+  function cancelRows(xhr, body)
+  {
+    let ids;
+    try
+    {
+      ids = JSON.parse(body)?.ids;
+    }
+    catch {}
+    const known = new Set(paperRows.map((row) => row.id));
+    const paper = Array.isArray(ids) ? ids.filter((id) => known.has(id)) : [];
+    if (!paper.length) return false;
+    paperRows = paperRows.map((row) =>
+      paper.includes(row.id) && row.status === "Active" ? { ...row, status: "Cancelled" } : row,
+    );
+    window.postMessage({ type: "scanpnl-paper-cancel-v1", ids: paper }, location.origin);
+    const text = JSON.stringify({ ids: paper });
+    for (const [key, value] of Object.entries({
+      readyState: 4,
+      status: 200,
+      statusText: "OK",
+      responseText: text,
+      response: text,
+      responseURL: pending.get(xhr).url.href,
+    }))
+    {
+      Object.defineProperty(xhr, key, { configurable: true, value });
+    }
+    xhr.getAllResponseHeaders = () => "content-type: application/json\r\n";
+    xhr.getResponseHeader = (name) => (/^content-type$/i.test(name) ? "application/json" : null);
+    setTimeout(() =>
+    {
+      for (const type of ["readystatechange", "load", "loadend"]) xhr.dispatchEvent(new ProgressEvent(type));
+    });
+    return true;
+  }
+
   // xhr: the same check when the request is sent
   const nativeOpen = XMLHttpRequest.prototype.open;
   const nativeSend = XMLHttpRequest.prototype.send;
@@ -208,6 +295,9 @@
   XMLHttpRequest.prototype.send = function (body)
   {
     const request = pending.get(this);
+    const target = request && enabled() ? request.url.origin + request.url.pathname : "";
+    if (ORDERS_READ.test(target)) mergeRows(this, syncBody(body));
+    if (ORDERS_CANCEL.test(target) && cancelRows(this, syncBody(body))) return;
     if (enabled() && request && rules.blocks(request.method, request.url, syncBody(body)))
     {
       console.warn("[ScanPNL] blocked real write request", request.url.href);
@@ -236,6 +326,15 @@
       paperOn = event.data.enabled !== false;
       publishMode();
       scan();
+    }
+    if (
+      event.source === window &&
+      event.origin === location.origin &&
+      event.data?.type === "scanpnl-paper-orders-v1" &&
+      Array.isArray(event.data.rows)
+    )
+    {
+      paperRows = event.data.rows.slice(0, 50).filter((row) => typeof row?.id === "string");
     }
   });
 

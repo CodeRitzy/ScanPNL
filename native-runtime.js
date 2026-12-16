@@ -10,6 +10,22 @@
   // parsed import maps (axiom's is about 200 kb, so each is parsed once)
   const parsedMaps = new WeakMap();
 
+  // axiom's loaded /assets/ urls in load order; chrome stops filling its resource timing buffer at
+  // 250 entries and axiom's requests fill it within minutes, so an observer keeps this list instead
+  const assetUrls = new Set();
+  const keepAssets = (entries) =>
+  {
+    for (const entry of entries)
+    {
+      if (entry.name.startsWith(location.origin + "/assets/")) assetUrls.add(entry.name);
+    }
+  };
+  keepAssets(performance.getEntriesByType("resource"));
+  new PerformanceObserver((list) => keepAssets(list.getEntries())).observe({
+    type: "resource",
+    buffered: true,
+  });
+
   // the imports of one import map script
   function importsOf(script)
   {
@@ -193,6 +209,7 @@
   }
 
   window.ScanPNLNativeRuntime = {
+    assets: () => [...assetUrls],
     ready,
     source,
     imports,

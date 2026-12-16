@@ -84,7 +84,7 @@ node tests/e2e/run.mjs
 node tests/e2e/lag.mjs
 ```
 
-The current release includes 84 automated checks: 28 unit tests, 55 browser checks against a stand-in Axiom page, and a page-lag check.
+The current release includes 114 automated checks: 37 unit tests, 76 browser checks against a stand-in Axiom page, and a page-lag check.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -93,8 +93,9 @@ The current release includes 84 automated checks: 28 unit tests, 55 browser chec
 1. Open the ScanPNL popup and switch it on. Open Axiom tabs reload into paper mode.
 2. Open a Solana token on Axiom. The ScanPNL chip sits on Axiom's Instant Trade panel, and its buy and sell buttons and presets place simulated orders.
 3. Press Quick Buy on Pulse, Discover, or the wallet tracker. The simulated buy uses your Axiom quick-buy preset and follows Axiom's quick-buy behavior (stay, go to the token, or open it in a new tab).
-4. Review simulated positions in Axiom's positions table, ticker bar, P&amp;L tracker, and portfolio (select the ScanPNL wallet). Use Share P&amp;L to make a card for a position.
-5. Use the popup to see the balance and open positions, set the starting balance, P&amp;L currency, and fill delay, export or import a backup, or reset the P&amp;L or the whole account.
+4. Place simulated limit orders from Axiom's Limit tab, or Adv. orders (Migration, Curve, Dev Sell, Follow Sell, DCA, TWAP, Trailing SL). They fill at Axiom's live price when their trigger is met, show as lines on the chart, and are listed in the popup with a Cancel button.
+5. Review simulated positions in Axiom's positions table, ticker bar, P&amp;L tracker, and portfolio (select the ScanPNL wallet). Use Share P&amp;L to make a card for a position.
+6. Use the popup to see the balance and open positions, set the starting balance, P&amp;L currency, and fill delay, export or import a backup, or reset the P&amp;L or the whole account.
 
 Settings save automatically. Fees follow Axiom: the 1% platform fee, the token's tax, and your preset's priority fee and bribe.
 
@@ -107,6 +108,9 @@ Settings save automatically. Fees follow Axiom: the 1% platform fee, the token's
 - [x] Live P&amp;L, chart markers, and average price lines
 - [x] Positions, portfolio, P&amp;L tracker, and Share P&amp;L cards
 - [x] Real-order blocking while ScanPNL is on
+- [x] Simulated limit orders and Adv. orders (Migration, Curve, Dev Sell, Follow Sell, DCA, TWAP, Trailing SL)
+- [ ] Limit orders: fix the "insufficient balance" message some accounts still see when placing one
+- [ ] Paper orders in Axiom's own Orders tab (built, not yet verified on the live site)
 - [ ] Broader live-terminal compatibility verification
 - [ ] Optional custom P&amp;L-card branding
 - [ ] Adding other chains for trading

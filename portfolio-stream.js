@@ -45,7 +45,7 @@
     connecting = runtime
       .attempt("stream", async () =>
       {
-        const assets = performance.getEntriesByType("resource").map((entry) => entry.name);
+        const assets = runtime.assets();
         let runtimeUrl = assets.find(
           (url) =>
             url.startsWith(location.origin + "/assets/sol-v2-runtime-") &&
